@@ -1,6 +1,8 @@
-//! Rename Preview tab: review old -> new names, toggle individual renames, apply or undo.
+//! Rename Preview tab: review old -> new names, toggle individual changes,
+//! apply or undo. Audio-track cleanup lives on its own Cleanup tab.
 
 use crate::app::{KuratorApp, PlanScope};
+use crate::model::Id;
 use crate::rename::OpKind;
 use crate::ui_common::*;
 use eframe::egui;
@@ -115,6 +117,7 @@ impl KuratorApp {
         let selected = self.plan.selectable_count();
         let conflicts = self.plan.ops.iter().filter(|o| o.conflict.is_some()).count();
         let skipped = self.plan.skipped.len();
+        let busy = self.busy > 0;
 
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -134,7 +137,7 @@ impl KuratorApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
-                            selected > 0,
+                            selected > 0 && !busy,
                             egui::Button::new(
                                 egui::RichText::new(format!("Apply {selected} rename(s)…"))
                                     .color(DARK_TEXT)
@@ -144,7 +147,7 @@ impl KuratorApp {
                             .fill(ACCENT)
                             .corner_radius(egui::CornerRadius::same(8)),
                         )
-                        .on_hover_text("Renames the selected files on disk. You will be asked to confirm.")
+                        .on_hover_text("Applies the selected renames on disk. You will be asked to confirm.")
                         .clicked()
                     {
                         apply_clicked = true;
@@ -180,135 +183,154 @@ impl KuratorApp {
             });
         } else {
             let mut toggles: Vec<(usize, bool)> = Vec::new();
+            let mut show_order: Vec<Id> = Vec::new();
+            for op in &self.plan.ops {
+                if !show_order.contains(&op.show_id) {
+                    show_order.push(op.show_id);
+                }
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let mut last_show: Option<crate::model::Id> = None;
-                    for (i, op) in self.plan.ops.iter().enumerate() {
+                    for show_id in &show_order {
                         let root = self
                             .lib
-                            .show(op.show_id)
+                            .show(*show_id)
                             .map(|s| s.root.clone())
                             .unwrap_or_default();
-                        let from_disp = op
-                            .from
-                            .strip_prefix(&root)
-                            .unwrap_or(op.from.as_path())
-                            .display()
-                            .to_string();
-                        let to_disp = op
-                            .to
-                            .strip_prefix(&root)
-                            .unwrap_or(op.to.as_path())
-                            .display()
-                            .to_string();
+                        let show_name = self
+                            .plan
+                            .ops
+                            .iter()
+                            .find(|o| o.show_id == *show_id)
+                            .map(|o| o.show_name.clone())
+                            .unwrap_or_default();
+                        card(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(&show_name).size(15.0).strong().color(TEXT),
+                            );
+                        });
+                        ui.add_space(4.0);
 
-                        if last_show != Some(op.show_id) {
-                            last_show = Some(op.show_id);
-                            card(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(
-                                    egui::RichText::new(&op.show_name).size(15.0).strong().color(TEXT),
-                                );
-                            });
-                            ui.add_space(4.0);
-                        }
+                        for (i, op) in self
+                            .plan
+                            .ops
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, o)| o.show_id == *show_id)
+                        {
+                            let from_disp = op
+                                .from
+                                .strip_prefix(&root)
+                                .unwrap_or(op.from.as_path())
+                                .display()
+                                .to_string();
+                            let to_disp = op
+                                .to
+                                .strip_prefix(&root)
+                                .unwrap_or(op.to.as_path())
+                                .display()
+                                .to_string();
 
-                        let has_conflict = op.conflict.is_some();
-                        let mut sel = op.selected && !has_conflict;
-                        let disabled = has_conflict;
-                        let row_fill = if has_conflict {
-                            with_alpha(ERR, 14)
-                        } else if sel {
-                            with_alpha(ACCENT, 16)
-                        } else {
-                            with_alpha(CARD, 140)
-                        };
-                        egui::Frame::new()
-                            .fill(row_fill)
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let cb = ui.add_enabled(!disabled, egui::Checkbox::without_text(&mut sel));
-                                    if cb.changed() {
-                                        toggles.push((i, sel));
-                                    }
-                                    let avail = ui.available_width();
-                                    let col_w = ((avail - 54.0) / 2.0).max(150.0);
-
-                                    // Old name
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(col_w, 24.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&from_disp)
-                                                        .monospace()
-                                                        .size(12.0)
-                                                        .color(if sel { MUTED } else { with_alpha(MUTED, 140) }),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(op.from.display().to_string());
-                                        },
-                                    );
-                                    ui.label(egui::RichText::new("→").size(15.0).color(if sel { ACCENT } else { MUTED }));
-                                    // New name
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(col_w, 24.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&to_disp)
-                                                        .monospace()
-                                                        .size(12.0)
-                                                        .color(if has_conflict {
-                                                            ERR
-                                                        } else if sel {
-                                                            OK
-                                                        } else {
-                                                            with_alpha(MUTED, 160)
-                                                        }),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(op.to.display().to_string());
-                                        },
-                                    );
-                                });
-                                // Notes / conflicts line
-                                if has_conflict {
+                            let has_conflict = op.conflict.is_some();
+                            let mut sel = op.selected && !has_conflict;
+                            let disabled = has_conflict;
+                            let row_fill = if has_conflict {
+                                with_alpha(ERR, 14)
+                            } else if sel {
+                                with_alpha(ACCENT, 16)
+                            } else {
+                                with_alpha(CARD, 140)
+                            };
+                            egui::Frame::new()
+                                .fill(row_fill)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        pill(ui, "conflict", ERR);
-                                        ui.label(
-                                            egui::RichText::new(op.conflict.as_deref().unwrap_or("")).size(12.0).color(ERR),
+                                        let cb = ui.add_enabled(!disabled, egui::Checkbox::without_text(&mut sel));
+                                        if cb.changed() {
+                                            toggles.push((i, sel));
+                                        }
+                                        let avail = ui.available_width();
+                                        let col_w = ((avail - 54.0) / 2.0).max(150.0);
+
+                                        // Old name
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(col_w, 24.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&from_disp)
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .color(if sel { MUTED } else { with_alpha(MUTED, 140) }),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(op.from.display().to_string());
+                                            },
+                                        );
+                                        ui.label(egui::RichText::new("→").size(15.0).color(if sel { ACCENT } else { MUTED }));
+                                        // New name
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(col_w, 24.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&to_disp)
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .color(if has_conflict {
+                                                                ERR
+                                                            } else if sel {
+                                                                OK
+                                                            } else {
+                                                                with_alpha(MUTED, 160)
+                                                            }),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(op.to.display().to_string());
+                                            },
                                         );
                                     });
-                                } else if !op.note.is_empty() || op.kind == OpKind::Companion {
-                                    ui.horizontal(|ui| {
-                                        if op.kind == OpKind::Companion {
-                                            pill(ui, "subtitle", ACCENT);
-                                        }
-                                        if !op.note.is_empty() {
-                                            let color = if op.note.contains("not in the matched") || op.note.contains("No episode title") {
-                                                WARN
-                                            } else {
-                                                MUTED
-                                            };
-                                            ui.label(egui::RichText::new(&op.note).size(11.5).color(color));
-                                        }
-                                    });
-                                }
-                            });
+                                    // Notes / conflicts line
+                                    if has_conflict {
+                                        ui.horizontal(|ui| {
+                                            pill(ui, "conflict", ERR);
+                                            ui.label(
+                                                egui::RichText::new(op.conflict.as_deref().unwrap_or("")).size(12.0).color(ERR),
+                                            );
+                                        });
+                                    } else if !op.note.is_empty() || op.kind == OpKind::Companion {
+                                        ui.horizontal(|ui| {
+                                            if op.kind == OpKind::Companion {
+                                                pill(ui, "subtitle", ACCENT);
+                                            }
+                                            if !op.note.is_empty() {
+                                                let color = if op.note.contains("not in the matched") || op.note.contains("No episode title") {
+                                                    WARN
+                                                } else {
+                                                    MUTED
+                                                };
+                                                ui.label(egui::RichText::new(&op.note).size(11.5).color(color));
+                                            }
+                                        });
+                                    }
+                                });
                             ui.add_space(3.0);
+                        }
                     }
                 });
             for (i, sel) in toggles {
-                self.plan.ops[i].selected = sel;
+                if let Some(op) = self.plan.ops.get_mut(i) {
+                    op.selected = sel;
+                }
             }
         }
 
@@ -356,7 +378,7 @@ impl KuratorApp {
         let mut confirm = false;
         let mut cancel = false;
         let resp = egui::Modal::new(egui::Id::unique("apply_confirm")).show(ctx, |ui| {
-            ui.set_width(480.0);
+            ui.set_width(500.0);
             ui.label(egui::RichText::new("Apply renames?").size(19.0).strong().color(TEXT));
             ui.add_space(8.0);
             ui.label(

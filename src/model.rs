@@ -382,6 +382,21 @@ pub struct Settings {
     #[serde(default = "default_favorite_movie_source")]
     pub favorite_movie_source: Provider,
     pub recursive: bool,
+    /// Comma-separated audio languages to keep during audio cleanup, e.g. "eng" or
+    /// "eng, jpn". Accepts ISO 639 codes, shorthands or common language names.
+    #[serde(default = "default_audio_keep_languages")]
+    pub audio_keep_languages: String,
+    /// Keep tracks with a missing/unknown/odd language tag instead of removing them.
+    #[serde(default = "default_audio_keep_unknown")]
+    pub audio_keep_unknown: bool,
+}
+
+fn default_audio_keep_languages() -> String {
+    "eng".into()
+}
+
+fn default_audio_keep_unknown() -> bool {
+    true
 }
 
 fn default_favorite_tv_source() -> Provider {
@@ -417,6 +432,8 @@ impl Default for Settings {
             favorite_anime_source: Provider::AniList,
             favorite_movie_source: Provider::Tmdb,
             recursive: true,
+            audio_keep_languages: default_audio_keep_languages(),
+            audio_keep_unknown: default_audio_keep_unknown(),
         }
     }
 }

@@ -829,3 +829,108 @@ fn offline_root_keeps_matches_until_show_deleted_or_drive_returns() {
     assert!(lib.show(b_id).is_none());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn audio_cleanup_plan_ignores_single_track_and_cleans_dual_audio_video() {
+    if crate::audio::check_tools().is_err() {
+        return;
+    }
+    let base = tmp_dir("audio_plan");
+    let root = base.join("library");
+    let season = root.join("Show").join("Season 01");
+    fs::create_dir_all(&season).unwrap();
+    let dual = season.join("Show - S01E01.mkv");
+    let single = season.join("Show - S01E02.mkv");
+    let make = |out: &Path, with_second: bool| {
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=32x24:r=10:d=0.3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=0.3",
+        ]);
+        if with_second {
+            cmd.args(["-f", "lavfi", "-i", "sine=f=660:d=0.3"]);
+        }
+        cmd.args(["-map", "0:v", "-map", "1:a"]);
+        if with_second {
+            cmd.args(["-map", "2:a"]);
+        }
+        cmd.args([
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-metadata:s:a:0",
+            "language=eng",
+        ]);
+        if with_second {
+            cmd.args(["-metadata:s:a:1", "language=jpn"]);
+        }
+        cmd.arg(out);
+        assert!(cmd.status().expect("run ffmpeg").success());
+    };
+    make(&dual, true);
+    make(&single, false);
+
+    let mut lib = Library::default();
+    lib.roots.push(root.clone());
+    lib.settings = test_settings();
+    lib.settings.audio_keep_languages = "eng".into();
+    let shows = scan::scan_library(&[root.clone()], &lib.settings);
+    scan::merge_scan(&mut lib, shows);
+    let id = lib.shows[0].id;
+
+    // Names are already clean, so the rename plan is empty while the Cleanup plan
+    // contains the dual-audio file; the single-track file is ignored.
+    let rename_plan = rename::build_plan(&lib, &[id]);
+    assert!(rename_plan.ops.is_empty(), "unexpected renames: {:?}", rename_plan.ops);
+    assert!(!rename::show_needs_cleanup(&lib, id));
+
+    let cleanup = crate::audio::build_cleanup_plan(&lib, &[id]);
+    assert_eq!(cleanup.ops.len(), 1);
+    assert_eq!(cleanup.ops[0].path, dual);
+    assert_eq!(cleanup.ops[0].track_labels, vec!["eng", "jpn"]);
+    assert_eq!(cleanup.ops[0].keep_labels, vec!["eng"]);
+    assert_eq!(cleanup.ops[0].keep_languages, vec!["eng"]);
+    assert!(cleanup.ops[0].keep_unknown);
+    assert_eq!(cleanup.ignored.len(), 1, "{:?}", cleanup.ignored);
+    assert!(cleanup.ignored[0].contains("only one audio track"));
+
+    // An empty keep list produces a warning and no ops.
+    lib.settings.audio_keep_languages = "  ".into();
+    let empty = crate::audio::build_cleanup_plan(&lib, &[id]);
+    assert!(empty.ops.is_empty());
+    assert!(!empty.warnings.is_empty());
+    lib.settings.audio_keep_languages = "eng".into();
+
+    // Clean the planned file; afterwards the show is clean.
+    let outcome = crate::audio::clean_file(
+        &cleanup.ops[0].path,
+        &cleanup.ops[0].keep_languages,
+        cleanup.ops[0].keep_unknown,
+    )
+    .unwrap();
+    match outcome {
+        crate::audio::CleanOutcome::Cleaned { removed, kept } => {
+            assert_eq!(removed, vec!["jpn"]);
+            assert_eq!(kept, vec!["eng"]);
+        }
+        other => panic!("expected Cleaned, got {other:?}"),
+    }
+    let probed = crate::audio::probe(&dual).unwrap();
+    assert_eq!(probed.audio.len(), 1);
+    assert_eq!(probed.audio[0].language.as_deref(), Some("eng"));
+    let after = crate::audio::build_cleanup_plan(&lib, &[id]);
+    assert!(after.ops.is_empty());
+
+    let _ = fs::remove_dir_all(&base);
+}

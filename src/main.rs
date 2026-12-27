@@ -3,6 +3,7 @@
 // and applied explicitly by the user.
 
 mod app;
+mod audio;
 mod metadata;
 mod model;
 mod parse;
@@ -11,6 +12,7 @@ mod persist;
 mod pipeline_tests;
 mod rename;
 mod scan;
+mod ui_cleanup;
 mod ui_collection;
 mod ui_common;
 mod ui_library;

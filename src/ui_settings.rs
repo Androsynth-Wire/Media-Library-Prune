@@ -213,6 +213,9 @@ impl KuratorApp {
                 });
                 ui.add_space(10.0);
 
+                // Audio-track cleanup lives on its own Cleanup tab, so there is nothing
+                // to configure here.
+
                 // ---- Providers ---------------------------------------------------
                 card(ui, |ui| {
                     section_label(ui, "Metadata providers");
@@ -417,6 +420,7 @@ impl KuratorApp {
             }
             self.dirty = true;
             self.plan_dirty = true;
+            self.cleanup_dirty = true;
             self.set_info(format!(
                 "Folder default for {} set to {}.",
                 root.display(),
@@ -426,6 +430,7 @@ impl KuratorApp {
         if changed {
             self.dirty = true;
             self.plan_dirty = true;
+            self.cleanup_dirty = true;
         }
         if reset_templates {
             let d = Settings::default();
@@ -441,6 +446,7 @@ impl KuratorApp {
             s.include_companions = d.include_companions;
             self.dirty = true;
             self.plan_dirty = true;
+            self.cleanup_dirty = true;
             self.set_info("Templates reset to defaults.");
         }
         if add_root {
@@ -461,6 +467,9 @@ impl KuratorApp {
                 self.plan_built = false;
                 self.dirty = true;
                 self.plan_dirty = true;
+                self.cleanup = crate::audio::CleanupPlan::default();
+                self.cleanup_built = false;
+                self.cleanup_dirty = true;
                 if self.lib.roots.is_empty() {
                     self.lib.shows.clear();
                     self.selected = None;

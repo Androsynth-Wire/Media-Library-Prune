@@ -86,6 +86,22 @@ pub fn load_library() -> Library {
             if lib.next_id <= max_id {
                 lib.next_id = max_id + 1;
             }
+            // The first cut of audio cleanup defaulted to keeping Japanese; the
+            // intended default is English. Migrate that untouched old default
+            // (cleanup disabled, keep list left at `jpn`), but preserve an
+            // explicitly enabled `jpn` keep list.
+            let legacy_cleanup_off = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/settings/remove_other_audio")
+                        .and_then(|b| b.as_bool())
+                })
+                == Some(false);
+            if legacy_cleanup_off
+                && lib.settings.audio_keep_languages.trim().eq_ignore_ascii_case("jpn")
+            {
+                lib.settings.audio_keep_languages = "eng".into();
+            }
             lib
         }
         Err(e) => {

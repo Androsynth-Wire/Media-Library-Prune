@@ -54,6 +54,7 @@ impl KuratorApp {
             }
             self.dirty = true;
             self.plan_dirty = true;
+            self.cleanup_dirty = true;
         }
     }
 

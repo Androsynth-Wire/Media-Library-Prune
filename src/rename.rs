@@ -348,14 +348,15 @@ pub fn build_plan(lib: &Library, show_ids: &[Id]) -> Plan {
                 }
             }
         }
+
     }
 
     detect_conflicts(&mut plan);
     plan
 }
 
-/// True when a preview for this show would contain at least one rename (or a file that
-/// needs manual fixing before it can be renamed).
+/// True when a preview for this show would contain at least one rename (or a file
+/// that needs manual fixing before it can be renamed).
 pub fn show_needs_cleanup(lib: &Library, show_id: Id) -> bool {
     if lib.show(show_id).map(|s| s.missing || s.ignored).unwrap_or(true) {
         return false;

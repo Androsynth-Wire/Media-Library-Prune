@@ -1,5 +1,6 @@
 //! Application state, background task plumbing and the main window frame.
 
+use crate::audio;
 use crate::metadata::{self, SearchResult};
 use crate::model::*;
 use crate::persist;
@@ -16,6 +17,7 @@ use std::time::Duration;
 pub enum Tab {
     Library,
     Rename,
+    Cleanup,
     Collection,
     Settings,
 }
@@ -25,6 +27,20 @@ pub enum StatusKind {
     Ok,
     Error,
     Info,
+}
+
+/// Result of cleaning the audio tracks of one video file.
+pub struct AudioJobResult {
+    pub show_id: Id,
+    pub path: PathBuf,
+    pub outcome: Result<audio::CleanOutcome, String>,
+}
+
+struct AudioJob {
+    show_id: Id,
+    path: PathBuf,
+    keep_languages: Vec<String>,
+    keep_unknown: bool,
 }
 
 pub enum TaskMsg {
@@ -43,6 +59,14 @@ pub enum TaskMsg {
     Poster {
         url: String,
         result: Result<(usize, usize, Vec<u8>), String>,
+    },
+    AudioProgress {
+        current: usize,
+        total: usize,
+        name: String,
+    },
+    AudioDone {
+        results: Vec<AudioJobResult>,
     },
 }
 
@@ -80,6 +104,13 @@ pub enum PlanScope {
     /// Every show that still has something to rename.
     Uncleaned,
     /// Every non-ignored show.
+    All,
+}
+
+/// Which shows an audio-cleanup preview is built for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CleanupScope {
+    Show,
     All,
 }
 
@@ -162,6 +193,17 @@ pub struct KuratorApp {
     pub show_forget_confirm: bool,
     pub show_remove_confirm: Option<Id>,
 
+    pub cleanup: audio::CleanupPlan,
+    pub cleanup_built: bool,
+    pub cleanup_dirty: bool,
+    pub cleanup_scope: CleanupScope,
+    pub show_cleanup_confirm: bool,
+    pub show_language_picker: bool,
+    pub language_picker_selection: HashSet<String>,
+    pub language_picker_filter: String,
+    pub language_picker_custom: String,
+    pub language_picker_error: Option<String>,
+
     pub browser: Option<FolderBrowser>,
     pub export_path: String,
 
@@ -208,6 +250,16 @@ impl KuratorApp {
             show_apply_confirm: false,
             show_forget_confirm: false,
             show_remove_confirm: None,
+            cleanup: audio::CleanupPlan::default(),
+            cleanup_built: false,
+            cleanup_dirty: false,
+            cleanup_scope: CleanupScope::Show,
+            show_cleanup_confirm: false,
+            show_language_picker: false,
+            language_picker_selection: HashSet::new(),
+            language_picker_filter: String::new(),
+            language_picker_custom: String::new(),
+            language_picker_error: None,
             browser: None,
             export_path: persist::reports_dir().join("collection-report.txt").display().to_string(),
             posters: HashMap::new(),
@@ -371,6 +423,68 @@ impl KuratorApp {
                         }
                     }
                 }
+                Ok(TaskMsg::AudioProgress { current, total, name }) => {
+                    self.set_info(format!("Cleaning audio tracks {current}/{total}: {name}"));
+                }
+                Ok(TaskMsg::AudioDone { results }) => {
+                    self.busy = self.busy.saturating_sub(1);
+                    let mut cleaned = 0usize;
+                    let mut kept_total = 0usize;
+                    let mut ignored = 0usize;
+                    let mut ignored_reason = String::new();
+                    let mut removed_total = 0usize;
+                    let mut failures: Vec<String> = Vec::new();
+                    for r in results {
+                        match r.outcome {
+                            Ok(audio::CleanOutcome::Cleaned { removed, kept }) => {
+                                cleaned += 1;
+                                removed_total += removed.len();
+                                kept_total += kept.len();
+                                let new_size = std::fs::metadata(&r.path).map(|m| m.len()).ok();
+                                if let Some(show) = self.lib.show_mut(r.show_id) {
+                                    if let Some(f) = show.files.iter_mut().find(|f| f.path == r.path) {
+                                        if let Some(sz) = new_size {
+                                            f.size = sz;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(audio::CleanOutcome::Ignored(reason)) => {
+                                ignored += 1;
+                                if ignored_reason.is_empty() {
+                                    ignored_reason = reason;
+                                }
+                            }
+                            Err(e) => {
+                                let fname = r
+                                    .path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| r.path.display().to_string());
+                                failures.push(format!("{fname}: {e}"));
+                            }
+                        }
+                    }
+                    self.dirty = true;
+                    self.plan_dirty = true;
+                    self.cleanup_dirty = true;
+                    let ignored_txt = if ignored > 0 && !ignored_reason.is_empty() {
+                        format!("{ignored} ignored ({ignored_reason})")
+                    } else {
+                        format!("{ignored} ignored")
+                    };
+                    if failures.is_empty() {
+                        self.set_ok(format!(
+                            "Cleaned audio in {cleaned} file(s) (removed {removed_total} track(s), kept {kept_total}); {ignored_txt}."
+                        ));
+                    } else {
+                        let first = failures.first().cloned().unwrap_or_default();
+                        self.set_error(format!(
+                            "Cleaned audio in {cleaned} file(s) (removed {removed_total} track(s), kept {kept_total}); {ignored_txt}; {} failed — {first}",
+                            failures.len()
+                        ));
+                    }
+                }
                 Ok(TaskMsg::Scanned { result }) => {
                     self.busy = self.busy.saturating_sub(1);
                     match result {
@@ -378,6 +492,7 @@ impl KuratorApp {
                             let stats = scan::merge_scan(&mut self.lib, scanned);
                             self.dirty = true;
                             self.plan_dirty = true;
+                            self.cleanup_dirty = true;
                             if let Some(id) = self.selected {
                                 if self.lib.show(id).is_none() {
                                     self.selected = None;
@@ -427,6 +542,7 @@ impl KuratorApp {
             auto_map_absolute(show, false);
             self.dirty = true;
             self.plan_dirty = true;
+            self.cleanup_dirty = true;
         }
     }
 
@@ -523,15 +639,22 @@ impl KuratorApp {
         let n = self.plan.ops.len();
         let conflicts = self.plan.ops.iter().filter(|o| o.conflict.is_some()).count();
         let skipped = self.plan.skipped.len();
-        self.set_info(format!(
-            "Preview built: {} rename(s) proposed{} {}.",
-            n,
-            if conflicts > 0 { format!(", {conflicts} conflict(s)") } else { String::new() },
-            if skipped > 0 { format!(", {skipped} skipped") } else { String::new() }
-        ));
+        let mut parts = vec![format!("{n} rename(s) proposed")];
+        if conflicts > 0 {
+            parts.push(format!("{conflicts} conflict(s)"));
+        }
+        if skipped > 0 {
+            parts.push(format!("{skipped} skipped"));
+        }
+        self.set_info(format!("Preview built: {}.", parts.join(", ")));
     }
 
     pub fn apply_current_plan(&mut self) {
+        if self.busy > 0 {
+            self.show_apply_confirm = false;
+            self.set_error("A background task is still running — wait for it to finish before applying.");
+            return;
+        }
         let ops = self.plan.selected_ops();
         if ops.is_empty() {
             self.set_error("No renames selected.");
@@ -545,6 +668,7 @@ impl KuratorApp {
                 self.plan = Plan::default();
                 self.plan_built = false;
                 self.plan_dirty = false;
+                self.cleanup_dirty = true;
                 self.show_apply_confirm = false;
                 self.set_ok(format!("Renamed {n} file(s). You can undo this from the Rename tab or Settings."));
             }
@@ -556,11 +680,117 @@ impl KuratorApp {
         }
     }
 
+    /// Build the Cleanup tab's audio preview for the chosen scope.
+    pub fn build_cleanup_preview(&mut self) {
+        let ids: Vec<Id> = match self.cleanup_scope {
+            CleanupScope::All => self
+                .lib
+                .shows
+                .iter()
+                .filter(|s| !s.ignored && !s.missing)
+                .map(|s| s.id)
+                .collect(),
+            CleanupScope::Show => match self.selected {
+                Some(id) => {
+                    if self.lib.show(id).map(|s| s.missing || s.ignored).unwrap_or(true) {
+                        self.set_error("The selected show is missing/offline or ignored - reconnect the drive or pick another show.");
+                        return;
+                    }
+                    vec![id]
+                }
+                None => {
+                    self.set_error("Select a show first, or switch the scope to 'All shows'.");
+                    return;
+                }
+            },
+        };
+        self.cleanup = audio::build_cleanup_plan(&self.lib, &ids);
+        self.cleanup_built = true;
+        self.cleanup_dirty = false;
+        let n = self.cleanup.ops.len();
+        let ignored = self.cleanup.ignored.len();
+        let warnings = self.cleanup.warnings.len();
+        if warnings > 0 {
+            self.set_error(format!(
+                "Cleanup preview: {}",
+                self.cleanup.warnings.first().cloned().unwrap_or_default()
+            ));
+        } else if n == 0 {
+            self.set_ok(format!(
+                "No audio cleanup needed - {ignored} file(s) already clean or ignored."
+            ));
+        } else {
+            let mut parts = vec![format!("{n} file(s) to clean")];
+            if ignored > 0 {
+                parts.push(format!("{ignored} ignored"));
+            }
+            self.set_info(format!("Cleanup preview built: {}.", parts.join(", ")));
+        }
+    }
+
+    /// Remove the selected non-kept audio tracks in the background.
+    pub fn apply_cleanup(&mut self, ctx: &egui::Context) {
+        if self.busy > 0 {
+            self.show_cleanup_confirm = false;
+            self.set_error("A background task is still running — wait for it to finish before applying.");
+            return;
+        }
+        let ops = self.cleanup.selected_ops();
+        if ops.is_empty() {
+            self.show_cleanup_confirm = false;
+            self.set_error("No audio cleanups selected.");
+            return;
+        }
+        let jobs: Vec<AudioJob> = ops
+            .into_iter()
+            .map(|a| AudioJob {
+                show_id: a.show_id,
+                path: a.path,
+                keep_languages: a.keep_languages,
+                keep_unknown: a.keep_unknown,
+            })
+            .collect();
+        let total = jobs.len();
+        self.busy += 1;
+        self.cleanup = audio::CleanupPlan::default();
+        self.cleanup_built = false;
+        self.cleanup_dirty = false;
+        self.show_cleanup_confirm = false;
+        self.set_info(format!("Cleaning audio tracks in {total} file(s)…"));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut results = Vec::new();
+            for (i, job) in jobs.into_iter().enumerate() {
+                let name = job
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| job.path.display().to_string());
+                let _ = tx.send(TaskMsg::AudioProgress {
+                    current: i + 1,
+                    total,
+                    name,
+                });
+                ctx.request_repaint();
+                let outcome = audio::clean_file(&job.path, &job.keep_languages, job.keep_unknown);
+                results.push(AudioJobResult {
+                    show_id: job.show_id,
+                    path: job.path,
+                    outcome,
+                });
+            }
+            let _ = tx.send(TaskMsg::AudioDone { results });
+            ctx.request_repaint();
+        });
+    }
+
     pub fn undo_last(&mut self) {
         match rename::undo_last(&mut self.lib) {
             Ok(msg) => {
                 self.dirty = true;
                 self.plan_dirty = true;
+                self.cleanup_dirty = true;
                 self.plan = Plan::default();
                 self.plan_built = false;
                 self.set_ok(msg);
@@ -608,6 +838,14 @@ impl KuratorApp {
                                 format!("Rename Preview ({})", self.plan.ops.len())
                             } else {
                                 "Rename Preview".to_string()
+                            },
+                        ),
+                        (
+                            Tab::Cleanup,
+                            if self.cleanup_built && !self.cleanup.ops.is_empty() {
+                                format!("Cleanup ({})", self.cleanup.ops.len())
+                            } else {
+                                "Cleanup".to_string()
                             },
                         ),
                         (Tab::Collection, "Collection".to_string()),
@@ -1020,6 +1258,8 @@ impl KuratorApp {
 
     fn show_modals(&mut self, ctx: &egui::Context) {
         self.show_apply_confirm(ctx);
+        self.show_cleanup_confirm(ctx);
+        self.show_language_picker(ctx);
         self.show_forget_confirm(ctx);
         self.show_remove_show_confirm(ctx);
     }
@@ -1042,6 +1282,9 @@ impl KuratorApp {
         self.plan = Plan::default();
         self.plan_built = false;
         self.plan_dirty = true;
+        self.cleanup = audio::CleanupPlan::default();
+        self.cleanup_built = false;
+        self.cleanup_dirty = true;
         self.dirty = true;
         self.set_info(format!(
             "Deleted \"{name}\" from the library. Files on disk were not touched."
@@ -1115,6 +1358,7 @@ impl eframe::App for KuratorApp {
             .show(root, |ui| match self.tab {
                 Tab::Library => self.ui_library(ui),
                 Tab::Rename => self.ui_rename(ui),
+                Tab::Cleanup => self.ui_cleanup(ui),
                 Tab::Collection => self.ui_collection(ui),
                 Tab::Settings => self.ui_settings(ui),
             });
