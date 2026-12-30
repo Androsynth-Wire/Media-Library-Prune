@@ -2,17 +2,17 @@
 
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 
-pub const BG: Color32 = Color32::from_rgb(0x14, 0x16, 0x1c);
-pub const PANEL: Color32 = Color32::from_rgb(0x1a, 0x1d, 0x26);
-pub const CARD: Color32 = Color32::from_rgb(0x20, 0x24, 0x30);
-pub const CARD_HI: Color32 = Color32::from_rgb(0x2a, 0x30, 0x40);
-pub const BORDER: Color32 = Color32::from_rgb(0x30, 0x37, 0x49);
-pub const TEXT: Color32 = Color32::from_rgb(0xe8, 0xea, 0xf2);
-pub const MUTED: Color32 = Color32::from_rgb(0x8d, 0x96, 0xab);
-pub const ACCENT: Color32 = Color32::from_rgb(0x74, 0xad, 0xff);
-pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x2b, 0x3f, 0x66);
-pub const OK: Color32 = Color32::from_rgb(0x5f, 0xd6, 0x8e);
-pub const WARN: Color32 = Color32::from_rgb(0xf2, 0xb6, 0x57);
+pub const BG: Color32 = Color32::from_rgb(0x11, 0x13, 0x19);
+pub const PANEL: Color32 = Color32::from_rgb(0x17, 0x1a, 0x22);
+pub const CARD: Color32 = Color32::from_rgb(0x1d, 0x21, 0x2c);
+pub const CARD_HI: Color32 = Color32::from_rgb(0x26, 0x2c, 0x3b);
+pub const BORDER: Color32 = Color32::from_rgb(0x2c, 0x33, 0x45);
+pub const TEXT: Color32 = Color32::from_rgb(0xea, 0xed, 0xf5);
+pub const MUTED: Color32 = Color32::from_rgb(0x8a, 0x94, 0xab);
+pub const ACCENT: Color32 = Color32::from_rgb(0x6e, 0xa8, 0xff);
+pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x24, 0x36, 0x57);
+pub const OK: Color32 = Color32::from_rgb(0x56, 0xd4, 0x89);
+pub const WARN: Color32 = Color32::from_rgb(0xf4, 0xb8, 0x59);
 pub const ERR: Color32 = Color32::from_rgb(0xf2, 0x6d, 0x6d);
 pub const DARK_TEXT: Color32 = Color32::from_rgb(0x0b, 0x10, 0x1a);
 
@@ -71,10 +71,20 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 /// A button with the accent colour, used for primary actions.
 pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let button = egui::Button::new(RichText::new(text).color(DARK_TEXT).strong().size(14.0))
-        .fill(ACCENT)
-        .corner_radius(CornerRadius::same(8));
-    ui.add(button)
+    primary_button_enabled(ui, true, text)
+}
+
+/// Accent primary button with explicit enabled state.
+pub fn primary_button_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let button = egui::Button::new(
+        RichText::new(text)
+            .color(if enabled { DARK_TEXT } else { MUTED })
+            .strong()
+            .size(13.5),
+    )
+    .fill(if enabled { ACCENT } else { CARD_HI })
+    .corner_radius(CornerRadius::same(8));
+    ui.add_enabled(enabled, button)
 }
 
 pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -86,11 +96,55 @@ pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 pub fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let button = egui::Button::new(RichText::new(text).size(13.0).color(ERR).strong())
-        .fill(with_alpha(ERR, 24))
-        .stroke(Stroke::new(1.0, with_alpha(ERR, 120)))
-        .corner_radius(CornerRadius::same(8));
-    ui.add(button)
+    danger_button_enabled(ui, true, text)
+}
+
+/// Danger button with explicit enabled state.
+pub fn danger_button_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let button = egui::Button::new(
+        RichText::new(text)
+            .size(13.5)
+            .color(if enabled { ERR } else { MUTED })
+            .strong(),
+    )
+    .fill(if enabled { with_alpha(ERR, 30) } else { CARD_HI })
+    .stroke(Stroke::new(
+        1.0,
+        if enabled { with_alpha(ERR, 140) } else { BORDER },
+    ))
+    .corner_radius(CornerRadius::same(8));
+    ui.add_enabled(enabled, button)
+}
+
+/// Compact horizontal progress bar (e.g. owned / total episodes).
+pub fn progress_bar(ui: &mut egui::Ui, fraction: f32, height: f32, color: Color32) {
+    let frac = fraction.clamp(0.0, 1.0);
+    let desired = egui::vec2(ui.available_width(), height);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let radius = CornerRadius::same((height * 0.5).ceil() as u8);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, radius, with_alpha(BORDER, 180));
+    if frac > 0.0 {
+        let mut fill = rect;
+        fill.set_width((rect.width() * frac).max(height.min(rect.width())));
+        painter.rect_filled(fill, radius, color);
+    }
+}
+
+/// Group header card used to separate shows in Rename Preview and Cleanup lists.
+pub fn group_header_card(ui: &mut egui::Ui, title: &str, count: usize, unit: &str) {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(14.5).strong().color(TEXT));
+                pill(ui, &format!("{count} {unit}"), MUTED);
+            });
+        });
 }
 
 pub fn section_label(ui: &mut egui::Ui, text: &str) {

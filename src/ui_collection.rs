@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 impl KuratorApp {
     pub fn ui_collection(&mut self, ui: &mut egui::Ui) {
-        let report = persist::build_report(&self.lib);
+        let report = self.collection_report();
         let ctx = ui.ctx().clone();
         let mut browse = false;
         let mut export = false;

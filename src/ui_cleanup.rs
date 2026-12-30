@@ -116,12 +116,11 @@ impl KuratorApp {
         });
         ui.add_space(10.0);
 
-        if prev_scope != self.cleanup_scope
-            || (self.cleanup_scope == CleanupScope::Show && prev_selected != self.selected)
+        if (prev_scope != self.cleanup_scope
+            || (self.cleanup_scope == CleanupScope::Show && prev_selected != self.selected))
+            && self.cleanup_built
         {
-            if self.cleanup_built {
-                self.cleanup_dirty = true;
-            }
+            self.cleanup_dirty = true;
         }
         if settings_changed {
             self.dirty = true;
@@ -199,23 +198,15 @@ impl KuratorApp {
                             .color(TEXT),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                selected > 0 && !busy,
-                                egui::Button::new(
-                                    egui::RichText::new(format!("Remove tracks in {selected} file(s)…"))
-                                        .color(ERR)
-                                        .strong()
-                                        .size(14.0),
-                                )
-                                .fill(with_alpha(ERR, 36))
-                                .stroke(egui::Stroke::new(1.0, with_alpha(ERR, 150)))
-                                .corner_radius(egui::CornerRadius::same(8)),
-                            )
-                            .on_hover_text(
-                                "Rewrites the selected files in place with ffmpeg. You will be asked to confirm.",
-                            )
-                            .clicked()
+                        if danger_button_enabled(
+                            ui,
+                            selected > 0 && !busy,
+                            &format!("Remove tracks in {selected} file(s)…"),
+                        )
+                        .on_hover_text(
+                            "Rewrites the selected files in place with ffmpeg. You will be asked to confirm.",
+                        )
+                        .clicked()
                         {
                             apply_clicked = true;
                         }
@@ -266,7 +257,7 @@ impl KuratorApp {
                 ui.add_space(4.0);
                 muted(
                     ui,
-                    "Demo: green tracks remain after cleanup; red struck-through tracks are removed. At least one kept-language track always remains.",
+                    "Green tracks remain after cleanup; red struck-through tracks are removed. At least one kept-language track always remains.",
                 );
             });
             ui.add_space(8.0);
@@ -295,15 +286,13 @@ impl KuratorApp {
                             .find(|o| o.show_id == *show_id)
                             .map(|o| o.show_name.clone())
                             .unwrap_or_default();
-                        card(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label(
-                                egui::RichText::new(&show_name)
-                                    .size(15.0)
-                                    .strong()
-                                    .color(TEXT),
-                            );
-                        });
+                        let show_op_count = self
+                            .cleanup
+                            .ops
+                            .iter()
+                            .filter(|o| o.show_id == *show_id)
+                            .count();
+                        group_header_card(ui, &show_name, show_op_count, "file(s)");
                         ui.add_space(4.0);
 
                         for (i, op) in self
@@ -653,20 +642,7 @@ impl KuratorApp {
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new(format!("Remove tracks from {count} file(s)"))
-                                .color(ERR)
-                                .strong()
-                                .size(14.0),
-                        )
-                        .fill(with_alpha(ERR, 36))
-                        .stroke(egui::Stroke::new(1.0, with_alpha(ERR, 170)))
-                        .corner_radius(egui::CornerRadius::same(8)),
-                    )
-                    .clicked()
-                {
+                if danger_button(ui, &format!("Remove tracks from {count} file(s)")).clicked() {
                     confirm = true;
                 }
                 if ghost_button(ui, "Cancel").clicked() {

@@ -71,7 +71,7 @@ pub fn expand_template(tpl: &str, vars: &HashMap<&'static str, String>) -> Strin
         if c == '{' {
             let mut name = String::new();
             let mut closed = false;
-            while let Some(nc) = chars.next() {
+            for nc in chars.by_ref() {
                 if nc == '}' {
                     closed = true;
                     break;

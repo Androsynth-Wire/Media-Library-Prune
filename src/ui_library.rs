@@ -180,19 +180,35 @@ impl KuratorApp {
                         );
                     });
                     ui.add_space(6.0);
+                    if show.kind_or_guess() != MediaKind::Movie {
+                        if let Some((owned, total)) = show.episode_progress() {
+                            if total > 0 {
+                                let bar_color = if owned >= total { OK } else { ACCENT };
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{owned}/{total} episodes owned"))
+                                            .size(12.0)
+                                            .color(if owned >= total { OK } else { MUTED })
+                                            .strong(),
+                                    );
+                                    let missing_n = total.saturating_sub(owned);
+                                    if missing_n > 0 {
+                                        ui.label(
+                                            egui::RichText::new(format!("({missing_n} missing)"))
+                                                .size(12.0)
+                                                .color(WARN),
+                                        );
+                                    }
+                                });
+                                ui.allocate_ui(egui::vec2(260.0, 6.0), |ui| {
+                                    progress_bar(ui, owned as f32 / total as f32, 6.0, bar_color);
+                                });
+                                ui.add_space(4.0);
+                            }
+                        }
+                    }
                     ui.horizontal(|ui| {
-                        let rename_resp = ui
-                            .add_enabled(
-                                !show.missing,
-                                egui::Button::new(
-                                    egui::RichText::new("Rename this show…")
-                                        .color(if show.missing { MUTED } else { DARK_TEXT })
-                                        .strong()
-                                        .size(14.0),
-                                )
-                                .fill(if show.missing { CARD } else { ACCENT })
-                                .corner_radius(egui::CornerRadius::same(8)),
-                            )
+                        let rename_resp = primary_button_enabled(ui, !show.missing, "Rename this show…")
                             .on_hover_text(
                                 "Opens the rename preview for this show only. Nothing is renamed until you review the preview and press Apply.",
                             );
@@ -806,6 +822,29 @@ impl KuratorApp {
                 .id_salt(("season", show.id, season))
                 .default_open(true)
                 .show(ui, |ui| {
+                    let all_included = indices.iter().all(|&i| show.files[i].include);
+                    let any_included = indices.iter().any(|&i| show.files[i].include);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!all_included, egui::Button::new(egui::RichText::new("Use all").size(11.5).color(if all_included { MUTED } else { TEXT })).fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::new(1.0, BORDER)).corner_radius(egui::CornerRadius::same(6)))
+                            .clicked()
+                        {
+                            for &i in &indices {
+                                show.files[i].include = true;
+                            }
+                            *changed = true;
+                        }
+                        if ui
+                            .add_enabled(any_included, egui::Button::new(egui::RichText::new("Use none").size(11.5).color(if any_included { TEXT } else { MUTED })).fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::new(1.0, BORDER)).corner_radius(egui::CornerRadius::same(6)))
+                            .clicked()
+                        {
+                            for &i in &indices {
+                                show.files[i].include = false;
+                            }
+                            *changed = true;
+                        }
+                    });
+                    ui.add_space(2.0);
                     egui::Grid::new(("episodes", show.id, season))
                         .num_columns(6)
                         .striped(true)

@@ -135,20 +135,13 @@ impl KuratorApp {
                 }
                 let undo_available = !self.lib.undo.is_empty();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            selected > 0 && !busy,
-                            egui::Button::new(
-                                egui::RichText::new(format!("Apply {selected} rename(s)…"))
-                                    .color(DARK_TEXT)
-                                    .strong()
-                                    .size(14.0),
-                            )
-                            .fill(ACCENT)
-                            .corner_radius(egui::CornerRadius::same(8)),
-                        )
-                        .on_hover_text("Applies the selected renames on disk. You will be asked to confirm.")
-                        .clicked()
+                    if primary_button_enabled(
+                        ui,
+                        selected > 0 && !busy,
+                        &format!("Apply {selected} rename(s)…"),
+                    )
+                    .on_hover_text("Applies the selected renames on disk. You will be asked to confirm.")
+                    .clicked()
                     {
                         apply_clicked = true;
                     }
@@ -158,10 +151,10 @@ impl KuratorApp {
                     if ghost_button(ui, "Select all").clicked() {
                         select_all = true;
                     }
-                    if undo_available {
-                        if ghost_button(ui, &format!("Undo last batch ({})", self.lib.undo.len())).clicked() {
-                            undo_clicked = true;
-                        }
+                    if undo_available
+                        && ghost_button(ui, &format!("Undo last batch ({})", self.lib.undo.len())).clicked()
+                    {
+                        undo_clicked = true;
                     }
                 });
             });
@@ -205,12 +198,13 @@ impl KuratorApp {
                             .find(|o| o.show_id == *show_id)
                             .map(|o| o.show_name.clone())
                             .unwrap_or_default();
-                        card(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label(
-                                egui::RichText::new(&show_name).size(15.0).strong().color(TEXT),
-                            );
-                        });
+                        let show_op_count = self
+                            .plan
+                            .ops
+                            .iter()
+                            .filter(|o| o.show_id == *show_id)
+                            .count();
+                        group_header_card(ui, &show_name, show_op_count, "rename(s)");
                         ui.add_space(4.0);
 
                         for (i, op) in self

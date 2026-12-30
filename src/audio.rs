@@ -208,7 +208,7 @@ pub fn canonical_language(raw: Option<&str>) -> Option<String> {
     // Accept BCP-47 / locale-style tags such as `en-US`, `en_GB`, `zh-Hans` by
     // matching on the primary language subtag.
     let tag = raw
-        .split(|c| c == '-' || c == '_')
+        .split(['-', '_'])
         .next()
         .unwrap_or("")
         .trim();

@@ -52,7 +52,7 @@ fn http_get_with_timeout(url: &str, headers: &[(&str, &str)], secs: u64) -> Resu
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let mut resp = req.call().map_err(|e| friendly_err(e))?;
+    let mut resp = req.call().map_err(friendly_err)?;
     resp.body_mut().read_to_string().map_err(|e| format!("read error: {e}"))
 }
 
@@ -69,7 +69,7 @@ fn http_post_json(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<Str
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let mut resp = req.send(body).map_err(|e| friendly_err(e))?;
+    let mut resp = req.send(body).map_err(friendly_err)?;
     resp.body_mut().read_to_string().map_err(|e| format!("read error: {e}"))
 }
 

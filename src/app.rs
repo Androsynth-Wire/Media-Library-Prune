@@ -51,7 +51,7 @@ pub enum TaskMsg {
     },
     Match {
         show_id: Id,
-        result: Result<MatchInfo, String>,
+        result: Result<Box<MatchInfo>, String>,
     },
     Scanned {
         result: Result<Vec<ShowItem>, String>,
@@ -167,12 +167,32 @@ impl FolderBrowser {
     }
 }
 
+/// Sort order for the library sidebar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    Name,
+    UnmatchedFirst,
+    MissingFirst,
+}
+
+impl SortOrder {
+    pub fn label(self) -> &'static str {
+        match self {
+            SortOrder::Name => "A–Z",
+            SortOrder::UnmatchedFirst => "Unmatched first",
+            SortOrder::MissingFirst => "Missing eps first",
+        }
+    }
+}
+
 pub struct KuratorApp {
     pub lib: Library,
     pub tab: Tab,
     pub selected: Option<Id>,
     pub filter: String,
     pub only_unmatched: bool,
+    pub kind_filter: Option<MediaKind>,
+    pub sort_order: SortOrder,
     pub search: SearchState,
     pub tmdb_tv_mode: bool,
     pub matching: HashSet<Id>,
@@ -184,6 +204,8 @@ pub struct KuratorApp {
     pub status: Option<(String, StatusKind)>,
     pub saved_at: Option<String>,
     pub dirty: bool,
+    pub report_dirty: bool,
+    report_cache: String,
 
     pub plan: Plan,
     pub plan_built: bool,
@@ -219,8 +241,10 @@ impl KuratorApp {
         let lib = persist::load_library();
         let (tx, rx) = channel();
         let selected = lib.shows.first().map(|s| s.id);
-        let mut search = SearchState::default();
-        search.show_id = selected;
+        let mut search = SearchState {
+            show_id: selected,
+            ..Default::default()
+        };
         let mut tmdb_tv_mode = false;
         if let Some(show) = selected.and_then(|id| lib.show(id)) {
             search.query = show.guess_title.clone();
@@ -234,6 +258,8 @@ impl KuratorApp {
             selected,
             filter: String::new(),
             only_unmatched: false,
+            kind_filter: None,
+            sort_order: SortOrder::Name,
             search,
             tmdb_tv_mode,
             matching: HashSet::new(),
@@ -243,6 +269,8 @@ impl KuratorApp {
             status: None,
             saved_at: None,
             dirty: false,
+            report_dirty: true,
+            report_cache: String::new(),
             plan: Plan::default(),
             plan_built: false,
             plan_dirty: false,
@@ -374,7 +402,7 @@ impl KuratorApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = metadata::fetch_match(&result, &settings);
+            let result = metadata::fetch_match(&result, &settings).map(Box::new);
             let _ = tx.send(TaskMsg::Match { show_id, result });
             ctx.request_repaint();
         });
@@ -405,6 +433,7 @@ impl KuratorApp {
                     self.matching.remove(&show_id);
                     match result {
                         Ok(m) => {
+                            let m = *m;
                             persist::store_cached_match(&m);
                             let name = m.name.clone();
                             let count = m.episodes.len();
@@ -466,6 +495,7 @@ impl KuratorApp {
                         }
                     }
                     self.dirty = true;
+                    self.report_dirty = true;
                     self.plan_dirty = true;
                     self.cleanup_dirty = true;
                     let ignored_txt = if ignored > 0 && !ignored_reason.is_empty() {
@@ -491,6 +521,7 @@ impl KuratorApp {
                         Ok(scanned) => {
                             let stats = scan::merge_scan(&mut self.lib, scanned);
                             self.dirty = true;
+                            self.report_dirty = true;
                             self.plan_dirty = true;
                             self.cleanup_dirty = true;
                             if let Some(id) = self.selected {
@@ -541,9 +572,18 @@ impl KuratorApp {
             show.ignored = false;
             auto_map_absolute(show, false);
             self.dirty = true;
+            self.report_dirty = true;
             self.plan_dirty = true;
             self.cleanup_dirty = true;
         }
+    }
+
+    pub fn collection_report(&mut self) -> String {
+        if self.report_dirty || self.report_cache.is_empty() {
+            self.report_cache = persist::build_report(&self.lib);
+            self.report_dirty = false;
+        }
+        self.report_cache.clone()
     }
 
     pub fn add_root(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -866,7 +906,16 @@ impl KuratorApp {
                             egui::Stroke::NONE
                         })
                         .corner_radius(egui::CornerRadius::same(8));
-                        if ui.add(button).clicked() {
+                        let resp = ui.add(button);
+                        if selected {
+                            let rect = resp.rect;
+                            let underline = egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + 8.0, rect.bottom() - 2.0),
+                                egui::pos2(rect.right() - 8.0, rect.bottom()),
+                            );
+                            ui.painter().rect_filled(underline, egui::CornerRadius::same(1), ACCENT);
+                        }
+                        if resp.clicked() {
                             wanted = Some(tab);
                         }
                     }
@@ -989,12 +1038,74 @@ impl KuratorApp {
                     });
                 });
                 ui.add_space(6.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("Filter shows…")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.checkbox(&mut self.only_unmatched, egui::RichText::new("Unmatched only").size(12.0).color(MUTED));
+                ui.horizontal(|ui| {
+                    let clear_w = if self.filter.is_empty() { 0.0 } else { 28.0 };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter)
+                            .hint_text("Filter shows…")
+                            .desired_width((ui.available_width() - clear_w).max(120.0)),
+                    );
+                    if !self.filter.is_empty()
+                        && ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("×").size(14.0).color(MUTED))
+                                    .fill(CARD)
+                                    .corner_radius(egui::CornerRadius::same(6)),
+                            )
+                            .on_hover_text("Clear filter")
+                            .clicked()
+                    {
+                        self.filter.clear();
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (opt, label) in [
+                        (None, "All"),
+                        (Some(MediaKind::Tv), "TV"),
+                        (Some(MediaKind::Anime), "Anime"),
+                        (Some(MediaKind::Movie), "Movie"),
+                    ] {
+                        let active = self.kind_filter == opt;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .size(11.5)
+                                .strong()
+                                .color(if active { DARK_TEXT } else { MUTED }),
+                        )
+                        .fill(if active { ACCENT } else { CARD })
+                        .stroke(if active {
+                            egui::Stroke::NONE
+                        } else {
+                            egui::Stroke::new(1.0, BORDER)
+                        })
+                        .corner_radius(egui::CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            self.kind_filter = opt;
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.only_unmatched,
+                        egui::RichText::new("Unmatched").size(12.0).color(MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("sidebar_sort")
+                            .selected_text(egui::RichText::new(self.sort_order.label()).size(11.5).color(MUTED))
+                            .width(122.0)
+                            .show_ui(ui, |ui| {
+                                for ord in [
+                                    SortOrder::Name,
+                                    SortOrder::UnmatchedFirst,
+                                    SortOrder::MissingFirst,
+                                ] {
+                                    ui.selectable_value(&mut self.sort_order, ord, ord.label());
+                                }
+                            });
+                    });
+                });
                 ui.add_space(4.0);
 
                 if self.lib.roots.is_empty() {
@@ -1011,12 +1122,20 @@ impl KuratorApp {
                     color: egui::Color32,
                     ignored: bool,
                     missing: bool,
+                    unmatched: bool,
+                    missing_eps: usize,
+                    progress: Option<(usize, usize)>,
                     poster_url: Option<String>,
                 }
                 let mut rows: Vec<Row> = Vec::new();
                 for show in &self.lib.shows {
                     if self.only_unmatched && show.matched.is_some() {
                         continue;
+                    }
+                    if let Some(kf) = self.kind_filter {
+                        if show.kind_or_guess() != kf {
+                            continue;
+                        }
                     }
                     if !filter.is_empty() {
                         let hay = format!(
@@ -1030,13 +1149,21 @@ impl KuratorApp {
                             continue;
                         }
                     }
+                    let progress = if !show.ignored && show.kind_or_guess() != MediaKind::Movie {
+                        show.episode_progress()
+                    } else {
+                        None
+                    };
+                    let missing_eps = progress
+                        .map(|(owned, total)| total.saturating_sub(owned))
+                        .unwrap_or(0);
                     let (mut color, mut sub) = if show.ignored {
                         (MUTED, format!("ignored · {} file(s)", show.files.len()))
                     } else if let Some(m) = &show.matched {
                         let kind = show.kind_or_guess();
                         let sub = if kind == MediaKind::Movie {
                             format!("movie · {} · {}", m.provider.short(), show.files.len())
-                        } else if let Some((owned, total)) = show.episode_progress() {
+                        } else if let Some((owned, total)) = progress {
                             let rating = m
                                 .rating
                                 .map(|r| format!("★ {r:.1} · "))
@@ -1070,25 +1197,51 @@ impl KuratorApp {
                         color,
                         ignored: show.ignored,
                         missing: show.missing,
+                        unmatched: show.matched.is_none(),
+                        missing_eps,
+                        progress,
                         poster_url: show.matched.as_ref().and_then(|m| m.poster_url.clone()),
                     });
+                }
+
+                match self.sort_order {
+                    SortOrder::Name => {
+                        rows.sort_by_key(|r| r.name.to_lowercase());
+                    }
+                    SortOrder::UnmatchedFirst => {
+                        rows.sort_by_key(|r| (!r.unmatched, r.missing, r.ignored, r.name.to_lowercase()));
+                    }
+                    SortOrder::MissingFirst => {
+                        rows.sort_by_key(|r| (std::cmp::Reverse(r.missing_eps), r.missing, r.ignored, r.name.to_lowercase()));
+                    }
                 }
 
                 let mut clicked: Option<Id> = None;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if rows.is_empty() && !self.lib.shows.is_empty() {
+                            ui.add_space(16.0);
+                            ui.vertical_centered(|ui| {
+                                muted(ui, "No shows match the current filters.");
+                            });
+                        }
                         for row in &rows {
                             let selected = self.selected == Some(row.id);
                             let fill = if selected { ACCENT_DIM } else { egui::Color32::TRANSPARENT };
                             let frame = egui::Frame::new()
                                 .fill(fill)
+                                .stroke(if selected {
+                                    egui::Stroke::new(1.0, with_alpha(ACCENT, 110))
+                                } else {
+                                    egui::Stroke::NONE
+                                })
                                 .corner_radius(egui::CornerRadius::same(8))
                                 .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        let _ = self.poster(ui, row.poster_url.as_deref(), &row.name, 50.0, 75.0);
+                                        let _ = self.poster(ui, row.poster_url.as_deref(), &row.name, 48.0, 72.0);
                                         ui.vertical(|ui| {
                                             let name_color = if row.missing {
                                                 with_alpha(MUTED, 170)
@@ -1117,9 +1270,24 @@ impl KuratorApp {
                                                     .truncate(),
                                                 );
                                             });
+                                            if let Some((owned, total)) = row.progress {
+                                                if total > 0 && !row.missing {
+                                                    ui.add_space(4.0);
+                                                    let bar_color = if owned >= total { OK } else { ACCENT };
+                                                    progress_bar(ui, owned as f32 / total as f32, 4.0, bar_color);
+                                                }
+                                            }
                                         });
                                     });
                                 });
+                            if selected {
+                                let rect = frame.response.rect;
+                                let bar = egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + 1.0, rect.top() + 8.0),
+                                    egui::pos2(rect.left() + 4.0, rect.bottom() - 8.0),
+                                );
+                                ui.painter().rect_filled(bar, egui::CornerRadius::same(2), ACCENT);
+                            }
                             let resp = frame
                                 .response
                                 .interact(egui::Sense::click())
@@ -1286,6 +1454,7 @@ impl KuratorApp {
         self.cleanup_built = false;
         self.cleanup_dirty = true;
         self.dirty = true;
+        self.report_dirty = true;
         self.set_info(format!(
             "Deleted \"{name}\" from the library. Files on disk were not touched."
         ));
@@ -1367,6 +1536,7 @@ impl eframe::App for KuratorApp {
         self.show_modals(&ctx);
 
         if self.dirty {
+            self.report_dirty = true;
             match persist::save_library(&self.lib) {
                 Ok(()) => {
                     self.dirty = false;
