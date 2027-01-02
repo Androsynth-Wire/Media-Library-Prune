@@ -467,10 +467,21 @@ fn scan_root(root: &Path, settings: &Settings, default_kind: MediaKind) -> Vec<S
             guess_year = raws.iter().find_map(|r| r.parsed.year);
         }
 
-        let has_abs = raws.iter().any(|r| r.parsed.absolute && r.parsed.episode.is_some());
+        let abs_count = raws
+            .iter()
+            .filter(|r| r.parsed.absolute && r.parsed.episode.is_some())
+            .count();
+        let explicit_count = raws
+            .iter()
+            .filter(|r| {
+                (!r.parsed.absolute && r.parsed.episode.is_some()) || r.season_hint.is_some()
+            })
+            .count();
         let has_ep = raws.iter().any(|r| r.parsed.episode.is_some());
         let has_hint = raws.iter().any(|r| r.season_hint.is_some());
-        let guessed_kind = if has_abs {
+        // A pack with both explicit SxxExx files and a few absolute "Episode NN"
+        // files is a TV show, not an anime series.
+        let guessed_kind = if abs_count > 0 && abs_count > explicit_count {
             MediaKind::Anime
         } else if has_ep || has_hint {
             MediaKind::Tv
@@ -545,6 +556,7 @@ fn scan_root(root: &Path, settings: &Settings, default_kind: MediaKind) -> Vec<S
                 companions,
                 include: true,
                 manual: false,
+                media_info: None,
             });
         }
 
@@ -586,6 +598,7 @@ fn scan_root(root: &Path, settings: &Settings, default_kind: MediaKind) -> Vec<S
             notes,
             container,
             missing: false,
+            disk_size: None,
         });
     }
 
@@ -645,6 +658,7 @@ pub fn merge_scan(lib: &mut Library, scanned: Vec<ShowItem>) -> ScanStats {
                 .or_else(|| primary.matched.as_ref().map(|m| m.kind))
                 .unwrap_or(sc.kind);
             sc.ignored = primary.ignored;
+            sc.disk_size = primary.disk_size.clone();
             for f in &mut sc.files {
                 for pv in &prevs {
                     if let Some(pf) = pv.files.iter().find(|p| p.path == f.path) {
@@ -654,6 +668,7 @@ pub fn merge_scan(lib: &mut Library, scanned: Vec<ShowItem>) -> ScanStats {
                         f.title_override = pf.title_override.clone();
                         f.manual = pf.manual;
                         f.include = pf.include;
+                        f.media_info = pf.media_info.clone();
                         break;
                     }
                 }

@@ -19,7 +19,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Debug)]
 pub struct AudioStream {
@@ -116,6 +115,32 @@ pub struct ProbedMedia {
     pub audio: Vec<AudioStream>,
     /// Container-level duration reported by ffprobe, in seconds.
     pub duration: Option<f64>,
+    /// Friendly label for the main video stream's codec, e.g. "H.264" or "HEVC".
+    pub video_codec: Option<String>,
+    /// Distinct audio language labels in stream order, e.g. ["eng", "jpn"].
+    pub audio_languages: Vec<String>,
+}
+
+/// Human-friendly label for an ffprobe `codec_name` video codec.
+pub fn video_codec_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "h264" | "avc1" | "avc3" => "H.264".into(),
+        "hevc" | "h265" | "hev1" | "hvc1" => "HEVC".into(),
+        "av1" | "av01" => "AV1".into(),
+        "vp9" | "vp09" => "VP9".into(),
+        "vp8" | "vp80" => "VP8".into(),
+        "mpeg4" | "mp4v" => "MPEG-4".into(),
+        "mpeg2video" => "MPEG-2".into(),
+        "mpeg1video" => "MPEG-1".into(),
+        "h263" => "H.263".into(),
+        "vc1" => "VC-1".into(),
+        "wmv1" | "wmv2" | "wmv3" => "WMV".into(),
+        "prores" => "ProRes".into(),
+        "dnxhd" => "DNxHD".into(),
+        "theora" => "Theora".into(),
+        "" => "Unknown".into(),
+        other => other.to_uppercase(),
+    }
 }
 
 /// One planned audio cleanup shown in the Cleanup tab.
@@ -455,14 +480,7 @@ pub enum AudioDecision {
 }
 
 fn language_label(s: &AudioStream) -> String {
-    canonical_language(s.language.as_deref()).unwrap_or_else(|| {
-        s.language
-            .as_deref()
-            .map(str::trim)
-            .filter(|x| !x.is_empty())
-            .map(|x| x.to_ascii_lowercase())
-            .unwrap_or_else(|| "unknown".into())
-    })
+    language_label_str(s.language.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -509,16 +527,6 @@ struct ProbeCacheEntry {
 }
 
 static PROBE_CACHE: OnceLock<Mutex<HashMap<PathBuf, ProbeCacheEntry>>> = OnceLock::new();
-
-fn file_stamp(path: &Path) -> Option<(u64, Option<u128>)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos());
-    Some((meta.len(), mtime))
-}
 
 /// Probe a media file's streams, using a small path-keyed cache that is invalidated
 /// whenever the file's size or modification time changes.
@@ -609,7 +617,7 @@ fn probe_uncached(path: &Path) -> Result<ProbedMedia, String> {
             "-print_format",
             "json",
             "-show_entries",
-            "format=duration:stream=index,codec_type,bit_rate,duration:stream_tags=language,BPS,DURATION,NUMBER_OF_BYTES",
+            "format=duration:stream=index,codec_type,codec_name,bit_rate,duration:stream_tags=language,BPS,DURATION,NUMBER_OF_BYTES",
         ])
         .arg(path)
         .stdin(Stdio::null())
@@ -638,18 +646,28 @@ fn probe_uncached(path: &Path) -> Result<ProbedMedia, String> {
         .ok_or_else(|| "ffprobe reported no streams".to_string())?;
     let mut all_indices = Vec::new();
     let mut audio = Vec::new();
+    let mut video_codec: Option<String> = None;
+    let mut audio_languages: Vec<String> = Vec::new();
     for s in streams {
         let Some(index) = s.get("index").and_then(|v| v.as_u64()).map(|n| n as u32) else {
             continue;
         };
         all_indices.push(index);
         let kind = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "video" && video_codec.is_none() {
+            video_codec = s
+                .get("codec_name")
+                .and_then(|v| v.as_str())
+                .map(video_codec_label);
+        }
         if kind == "audio" {
-            let language = s
-                .get("tags")
-                .and_then(|t| t.get("language"))
+            let language = tag_value(s, "language")
                 .and_then(|v| v.as_str())
                 .map(|x| x.to_string());
+            let label = language_label_str(language.as_deref());
+            if !audio_languages.contains(&label) {
+                audio_languages.push(label);
+            }
             let bytes = json_u64(tag_value(s, "NUMBER_OF_BYTES"));
             let bit_rate = json_u64(s.get("bit_rate"))
                 .or_else(|| json_u64(tag_value(s, "BPS")));
@@ -678,6 +696,17 @@ fn probe_uncached(path: &Path) -> Result<ProbedMedia, String> {
         all_indices,
         audio,
         duration,
+        video_codec,
+        audio_languages,
+    })
+}
+
+fn language_label_str(raw: Option<&str>) -> String {
+    canonical_language(raw).unwrap_or_else(|| {
+        raw.map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_ascii_lowercase())
+            .unwrap_or_else(|| "unknown".into())
     })
 }
 

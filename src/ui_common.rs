@@ -41,19 +41,20 @@ pub fn kind_label(kind: crate::model::MediaKind) -> &'static str {
 }
 
 /// Small coloured pill label.
-pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
     egui::Frame::new()
         .fill(bg)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(fg).strong());
-        });
+            ui.label(RichText::new(text).size(11.0).color(fg).strong())
+        })
+        .inner
 }
 
 /// Pill with a translucent background derived from `color`.
-pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
-    badge(ui, text, color, with_alpha(color, 34));
+pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    badge(ui, text, color, with_alpha(color, 34))
 }
 
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {

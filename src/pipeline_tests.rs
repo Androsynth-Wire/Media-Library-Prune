@@ -424,6 +424,41 @@ fn disabled_files_are_not_renamed() {
 }
 
 #[test]
+fn spaced_sxx_exx_and_prefixed_season_folders_group_into_one_show() {
+    let base = tmp_dir("spaced");
+    let root = base.join("library");
+    let show = root.join("HIGHLANDER Cartoons (1994-2007) - Complete Animated TV Series and ANIME Movie - 1080p x264");
+    touch(&show.join("1a. Season 1 (1994-95)/HIGHLANDER (T.A.S) - S01 E01 - The Last of the MacLeods (1080p - Web-DL).mp4"));
+    touch(&show.join("1a. Season 1 (1994-95)/HIGHLANDER (T.A.S) - S01 E02 - A Taste of Betrayal (1080p - Web-DL).mp4"));
+    touch(&show.join("1b. Season 2 (1995-96)/HIGHLANDER (T.A.S) - S02 E01 - The Sword of Evil (1080p - AMZN Web-DL).mp4"));
+    touch(&show.join("1b. Season 2 (1995-96)/HIGHLANDER (T.A.S) - S02 E02 - The Eye of Heaven (1080p - AMZN Web-DL).mp4"));
+    touch(&show.join("2. Flash Series (2001)/Highlander (The METHOS Chronicles) - Episode 01 (360p).mp4"));
+    touch(&show.join("3. Anime Movie (2007)/Highlander - The Search for Vengeance (2007 - 1080p BluRay).mp4"));
+    touch(&show.join("3. Anime Movie (2007)/Highlander - The Search for Vengeance (2007 - 1080p BluRay).srt"));
+
+    let shows = scan::scan_library(&[root.clone()], &test_settings());
+    assert_eq!(shows.len(), 2, "expected one show plus the standalone movie, got {:?}",
+        shows.iter().map(|s| (&s.guess_title, s.files.len())).collect::<Vec<_>>());
+    let tv = shows.iter().find(|s| s.dir == show).expect("TV show folder");
+    assert!(!tv.container);
+    assert_eq!(tv.kind, MediaKind::Tv);
+    assert_eq!(tv.files.len(), 5);
+    assert_eq!(tv.seasons(), vec![1, 2, 3]);
+    assert_eq!(
+        tv.files.iter().map(|f| (f.season, f.episode)).collect::<Vec<_>>(),
+        vec![(Some(1), Some(1)), (Some(1), Some(2)), (Some(2), Some(1)), (Some(2), Some(2)), (Some(3), Some(1))]
+    );
+    assert!(tv.files.iter().any(|f| f.parsed.episode_title_hint.as_deref() == Some("The Last of the MacLeods")));
+    assert_eq!(tv.files[4].companions.len(), 0);
+
+    let movie = shows.iter().find(|s| s.dir == show.join("3. Anime Movie (2007)")).unwrap();
+    assert_eq!(movie.kind, MediaKind::Movie);
+    assert_eq!(movie.files.len(), 1);
+    assert_eq!(movie.files[0].companions.len(), 1);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn cache_roundtrip_for_metadata() {
     // No network needed: exercises the on-disk cache helpers with an explicit config dir.
     let base = tmp_dir("cache");
@@ -931,6 +966,130 @@ fn audio_cleanup_plan_ignores_single_track_and_cleans_dual_audio_video() {
     assert_eq!(probed.audio[0].language.as_deref(), Some("eng"));
     let after = crate::audio::build_cleanup_plan(&lib, &[id]);
     assert!(after.ops.is_empty());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn media_info_reports_video_codec_and_audio_languages() {
+    assert_eq!(crate::audio::video_codec_label("h264"), "H.264");
+    assert_eq!(crate::audio::video_codec_label("hevc"), "HEVC");
+    assert_eq!(crate::audio::video_codec_label("av1"), "AV1");
+    assert_eq!(crate::audio::video_codec_label("vp9"), "VP9");
+    assert_eq!(crate::audio::video_codec_label("mpeg4"), "MPEG-4");
+    assert_eq!(crate::audio::video_codec_label(""), "Unknown");
+
+    if crate::audio::check_tools().is_err() {
+        return;
+    }
+    let base = tmp_dir("media_info");
+    let file = base.join("Show - S01E01.mkv");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=32x24:r=10:d=0.3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=0.3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=660:d=0.3",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "hevc",
+            "-c:a",
+            "aac",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=jpn",
+        ])
+        .arg(&file)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+
+    let info = crate::audio::probe(&file).unwrap();
+    assert_eq!(info.video_codec.as_deref(), Some("HEVC"));
+    assert_eq!(info.audio_languages, vec!["eng", "jpn"]);
+
+    // Cached info is fresh for the unchanged file and goes stale when replaced.
+    let (size, mtime) = file_stamp(&file).unwrap();
+    let cached = CachedMediaInfo {
+        size,
+        mtime,
+        video_codec: info.video_codec.clone(),
+        audio_languages: info.audio_languages.clone(),
+    };
+    assert!(cached.is_fresh(&file));
+    fs::write(&file, b"replaced").unwrap();
+    assert!(!cached.is_fresh(&file));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn merge_scan_preserves_cached_media_info_and_disk_size() {
+    let base = tmp_dir("cached_media");
+    let root = base.join("library");
+    let show_dir = root.join("Show");
+    fs::create_dir_all(&show_dir).unwrap();
+    let video = show_dir.join("Show - S01E01.mkv");
+    fs::write(&video, b"video").unwrap();
+    let (size, mtime) = file_stamp(&video).unwrap();
+    let cached = CachedMediaInfo {
+        size,
+        mtime,
+        video_codec: Some("H.264".into()),
+        audio_languages: vec!["eng".into(), "jpn".into()],
+    };
+    let disk = CachedDiskSize {
+        dir: show_dir.clone(),
+        files: 1,
+        video_bytes: size,
+        bytes: size + 100,
+    };
+
+    let mut lib = Library::default();
+    lib.settings = test_settings();
+    let mut shows = scan::scan_library(&[root.clone()], &lib.settings);
+    shows[0].disk_size = Some(disk.clone());
+    shows[0].files[0].media_info = Some(cached.clone());
+    scan::merge_scan(&mut lib, shows);
+
+    let rescanned = scan::scan_library(&[root.clone()], &lib.settings);
+    scan::merge_scan(&mut lib, rescanned);
+    assert_eq!(lib.shows[0].disk_size, Some(disk));
+    assert_eq!(lib.shows[0].files[0].media_info, Some(cached));
+    assert!(lib.shows[0].files[0].media_info.as_ref().unwrap().is_fresh(&video));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn directory_size_includes_companion_files() {
+    let base = tmp_dir("disk_size");
+    let show = base.join("Show");
+    touch(&show.join("Show - S01E01.mkv"));
+    fs::write(show.join("Show - S01E01.mkv"), vec![b'v'; 2048]).unwrap();
+    fs::write(show.join("Show - S01E01.en.srt"), vec![b's'; 512]).unwrap();
+    fs::create_dir_all(show.join("Season 2")).unwrap();
+    fs::write(show.join("Season 2/Show - S02E01.mkv"), vec![b'v'; 1024]).unwrap();
+    assert_eq!(directory_size(&show), 2048 + 512 + 1024);
+    assert_eq!(directory_size(&show.join("missing")), 0);
 
     let _ = fs::remove_dir_all(&base);
 }

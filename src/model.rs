@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 pub type Id = u64;
 
@@ -178,6 +179,50 @@ impl MatchInfo {
     }
 }
 
+/// File size and modification time, used to detect when cached media info is stale.
+pub fn file_stamp(path: &Path) -> Option<(u64, Option<u128>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Some((meta.len(), mtime))
+}
+
+/// Video codec and audio languages inspected once with ffprobe and stored in the
+/// library so selecting a show never has to re-scan its files.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CachedMediaInfo {
+    pub size: u64,
+    pub mtime: Option<u128>,
+    pub video_codec: Option<String>,
+    pub audio_languages: Vec<String>,
+}
+
+impl CachedMediaInfo {
+    pub fn is_fresh(&self, path: &Path) -> bool {
+        file_stamp(path) == Some((self.size, self.mtime))
+    }
+}
+
+/// Cached recursive size of a show's folder on disk, including companion files.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CachedDiskSize {
+    pub dir: PathBuf,
+    pub files: usize,
+    pub video_bytes: u64,
+    pub bytes: u64,
+}
+
+impl CachedDiskSize {
+    pub fn is_fresh(&self, show: &ShowItem) -> bool {
+        self.dir == show.dir
+            && self.files == show.files.len()
+            && self.video_bytes == show.total_size()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct EpisodeFile {
     #[allow(dead_code)]
@@ -198,6 +243,9 @@ pub struct EpisodeFile {
     pub include: bool,
     /// Set when the user renumbered by hand, so auto-mapping does not stomp it.
     pub manual: bool,
+    /// Cached video codec and audio languages, inspected in the background once.
+    #[serde(default)]
+    pub media_info: Option<CachedMediaInfo>,
 }
 
 impl EpisodeFile {
@@ -245,6 +293,9 @@ pub struct ShowItem {
     /// drive). Kept in the library with its match and edits until the user deletes it.
     #[serde(default)]
     pub missing: bool,
+    /// Cached total on-disk size of the show folder, computed in the background once.
+    #[serde(default)]
+    pub disk_size: Option<CachedDiskSize>,
 }
 
 impl ShowItem {
@@ -540,6 +591,32 @@ impl Library {
             self.root_kinds.insert(key, kind);
         }
     }
+}
+
+/// Sum the sizes of every file inside `dir`, recursively (does not follow symlinks).
+/// Used to show the show's total disk footprint, including companion files.
+pub fn directory_size(dir: &Path) -> u64 {
+    fn walk(path: &Path, total: &mut u64) {
+        let Ok(rd) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() {
+                walk(&path, total);
+            } else if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    *total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    let mut total = 0;
+    walk(dir, &mut total);
+    total
 }
 
 pub fn human_size(bytes: u64) -> String {

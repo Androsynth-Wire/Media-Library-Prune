@@ -4,10 +4,37 @@ use crate::app::{
     auto_map_absolute, default_provider_for, open_in_file_manager, open_url, renumber_sequential,
     reset_numbering, BrowserTarget, KuratorApp,
 };
+use crate::audio;
 use crate::metadata::SearchResult;
 use crate::model::*;
 use crate::ui_common::*;
 use eframe::egui;
+use std::collections::HashMap;
+
+/// Distinct audio languages across a show's files, with the number of files each
+/// language appears in (e.g. English · 12, French · 1), most common first.
+fn show_audio_languages(show: &ShowItem) -> Vec<(String, String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for f in &show.files {
+        let Some(info) = f.media_info.as_ref() else {
+            continue;
+        };
+        for code in &info.audio_languages {
+            *counts.entry(code.clone()).or_default() += 1;
+        }
+    }
+    let mut out: Vec<(String, String, usize)> = counts
+        .into_iter()
+        .map(|(code, count)| {
+            let name = audio::language_display_name(&code)
+                .unwrap_or(code.as_str())
+                .to_string();
+            (name, code, count)
+        })
+        .collect();
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    out
+}
 
 impl KuratorApp {
     pub fn ui_library(&mut self, ui: &mut egui::Ui) {
@@ -27,6 +54,9 @@ impl KuratorApp {
             self.selected = None;
             return;
         };
+        // Fill any uncached codec / language / size info in the background; cached
+        // shows do no work here, so selecting a show never stalls the UI.
+        self.ensure_media_info(ui.ctx(), Some(show_id));
 
         let mut changed = false;
         let mut write_back = false;
@@ -128,7 +158,17 @@ impl KuratorApp {
         } else {
             show.auto_kind()
         };
+        let disk_size = show
+            .disk_size
+            .as_ref()
+            .filter(|d| d.is_fresh(show))
+            .map(|d| d.bytes)
+            .unwrap_or_else(|| show.total_size());
+        let scanning = self.is_media_scanning(show.id);
+        let languages = show_audio_languages(show);
         let mut rename_clicked = false;
+        let mut cleanup_clicked = false;
+        let mut rescan_clicked = false;
         let mut remove_clicked = false;
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -142,7 +182,7 @@ impl KuratorApp {
                         }
                     });
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let kind = show.kind_or_guess();
                         pill(ui, kind_label(kind), kind_color(kind));
                         if let Some(m) = &show.matched {
@@ -156,6 +196,18 @@ impl KuratorApp {
                         if show.missing {
                             pill(ui, "Missing / offline", MUTED);
                         }
+                        pill(ui, &format!("{} on disk", human_size(disk_size)), ACCENT)
+                            .on_hover_text(format!(
+                                "Total size of everything in the show folder on disk ({}).{}",
+                                show.dir.display(),
+                                if show.missing {
+                                    " Folder offline — showing last known video size."
+                                } else if scanning {
+                                    " Measuring folder size in the background…"
+                                } else {
+                                    ""
+                                }
+                            ));
                     });
                     if show.missing {
                         ui.add_space(4.0);
@@ -207,7 +259,49 @@ impl KuratorApp {
                             }
                         }
                     }
-                    ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Audio languages").size(12.5).color(MUTED));
+                        if languages.is_empty() {
+                            if scanning {
+                                ui.spinner();
+                                ui.label(egui::RichText::new("Inspecting files in the background…").size(12.0).color(MUTED));
+                            } else {
+                                ui.label(egui::RichText::new("—").size(12.0).color(MUTED))
+                                    .on_hover_text("No audio languages detected (requires ffprobe)");
+                            }
+                        } else {
+                            for (name, code, count) in &languages {
+                                pill(ui, &format!("{name} · {count}"), OK).on_hover_text(format!(
+                                    "{name} ({code}) — present in {count} of {} file(s)",
+                                    show.files.len()
+                                ));
+                            }
+                            if scanning {
+                                ui.spinner();
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let cleanup_resp = ghost_button(ui, "Cleanup audio tracks…")
+                            .on_hover_text(
+                                "Opens the audio cleanup preview for this show only. Nothing is rewritten until you confirm (requires ffmpeg).",
+                            );
+                        if cleanup_resp.clicked() {
+                            cleanup_clicked = true;
+                        }
+                        if ghost_button(ui, "Rescan show")
+                            .on_hover_text(
+                                "Recheck this show's files on disk and refresh the cached video codec, audio languages and folder size (useful if files were swapped while keeping their names).",
+                            )
+                            .clicked()
+                        {
+                            rescan_clicked = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
                         let rename_resp = primary_button_enabled(ui, !show.missing, "Rename this show…")
                             .on_hover_text(
                                 "Opens the rename preview for this show only. Nothing is renamed until you review the preview and press Apply.",
@@ -300,6 +394,12 @@ impl KuratorApp {
         });
         if rename_clicked {
             self.preview_show_rename(show.id);
+        }
+        if cleanup_clicked {
+            self.preview_show_cleanup(show.id);
+        }
+        if rescan_clicked {
+            self.rescan_show_media(&ctx, show.id);
         }
         if remove_clicked {
             self.show_remove_confirm = Some(show.id);
@@ -716,10 +816,14 @@ impl KuratorApp {
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_default();
+                        let codec = f.media_info.as_ref().and_then(|m| m.video_codec.as_deref());
                         ui.allocate_ui_with_layout(
-                            egui::vec2(320.0, 22.0),
+                            egui::vec2(460.0, 22.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
+                                if let Some(codec) = codec {
+                                    pill(ui, codec, ACCENT).on_hover_text(format!("Video codec: {codec}"));
+                                }
                                 ui.add(
                                     egui::Label::new(egui::RichText::new(&file_name).monospace().size(12.0).color(TEXT))
                                         .truncate(),
@@ -936,14 +1040,15 @@ impl KuratorApp {
                                     *changed = true;
                                 }
 
-                                // File column
+                                // File column (wider, with video codec next to the name)
                                 let file_name = f
                                     .path
                                     .file_name()
                                     .map(|n| n.to_string_lossy().to_string())
                                     .unwrap_or_default();
+                                let codec = f.media_info.as_ref().and_then(|m| m.video_codec.as_deref());
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(300.0, 22.0),
+                                    egui::vec2(460.0, 22.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         if let Some(n) = parsed_abs_num {
@@ -955,6 +1060,9 @@ impl KuratorApp {
                                             if !m.has_episode(s, e) {
                                                 pill(ui, "not in metadata", WARN);
                                             }
+                                        }
+                                        if let Some(codec) = codec {
+                                            pill(ui, codec, ACCENT).on_hover_text(format!("Video codec: {codec}"));
                                         }
                                         ui.add(
                                             egui::Label::new(

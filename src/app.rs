@@ -68,6 +68,15 @@ pub enum TaskMsg {
     AudioDone {
         results: Vec<AudioJobResult>,
     },
+    /// Results of the background ffprobe / folder-size inspection, cached in library.json.
+    MediaInfo {
+        show_ids: Vec<Id>,
+        files: Vec<(Id, PathBuf, CachedMediaInfo)>,
+        disk_sizes: Vec<(Id, CachedDiskSize)>,
+        missing: Vec<(Id, PathBuf)>,
+        forced: bool,
+        rescan_name: Option<String>,
+    },
 }
 
 pub struct SearchState {
@@ -126,6 +135,16 @@ pub struct FolderBrowser {
     pub entries: Vec<PathBuf>,
     pub error: Option<String>,
     pub target: BrowserTarget,
+}
+
+struct MediaScanWork {
+    show_id: Id,
+    dir: PathBuf,
+    files: usize,
+    video_bytes: u64,
+    forced: bool,
+    /// Files whose cached media info is missing or stale, with their current stamp.
+    probe: Vec<(PathBuf, u64, Option<u128>)>,
 }
 
 impl FolderBrowser {
@@ -233,6 +252,11 @@ pub struct KuratorApp {
     pub posters: HashMap<String, egui::TextureHandle>,
     /// Poster URLs already requested (loaded successfully or not).
     poster_tried: HashSet<String>,
+
+    /// Show ids currently being inspected in the background (ffprobe + folder size).
+    media_scan_inflight: HashSet<Id>,
+    /// Show ids whose cached media info was invalidated by an explicit Rescan show.
+    media_scan_forced: HashSet<Id>,
 }
 
 impl KuratorApp {
@@ -292,7 +316,12 @@ impl KuratorApp {
             export_path: persist::reports_dir().join("collection-report.txt").display().to_string(),
             posters: HashMap::new(),
             poster_tried: HashSet::new(),
+            media_scan_inflight: HashSet::new(),
+            media_scan_forced: HashSet::new(),
         };
+        // Use any media info already stored in library.json, and inspect missing files
+        // in the background so opening a show never blocks on ffprobe.
+        app.ensure_media_info(&cc.egui_ctx, None);
         if !app.lib.roots.is_empty() {
             app.start_scan(&cc.egui_ctx);
         }
@@ -463,18 +492,31 @@ impl KuratorApp {
                     let mut ignored_reason = String::new();
                     let mut removed_total = 0usize;
                     let mut failures: Vec<String> = Vec::new();
+                    let mut rescan_shows: Vec<Id> = Vec::new();
                     for r in results {
                         match r.outcome {
                             Ok(audio::CleanOutcome::Cleaned { removed, kept }) => {
                                 cleaned += 1;
                                 removed_total += removed.len();
                                 kept_total += kept.len();
-                                let new_size = std::fs::metadata(&r.path).map(|m| m.len()).ok();
+                                let new_stamp = file_stamp(&r.path);
                                 if let Some(show) = self.lib.show_mut(r.show_id) {
+                                    show.disk_size = None;
                                     if let Some(f) = show.files.iter_mut().find(|f| f.path == r.path) {
-                                        if let Some(sz) = new_size {
+                                        if let Some((sz, mtime)) = new_stamp {
                                             f.size = sz;
+                                            f.media_info = Some(CachedMediaInfo {
+                                                size: sz,
+                                                mtime,
+                                                video_codec: f.media_info.as_ref().and_then(|m| m.video_codec.clone()),
+                                                audio_languages: kept.clone(),
+                                            });
+                                        } else {
+                                            f.media_info = None;
                                         }
+                                    }
+                                    if !rescan_shows.contains(&r.show_id) {
+                                        rescan_shows.push(r.show_id);
                                     }
                                 }
                             }
@@ -515,6 +557,61 @@ impl KuratorApp {
                         ));
                     }
                 }
+                Ok(TaskMsg::MediaInfo {
+                    show_ids,
+                    files,
+                    disk_sizes,
+                    missing,
+                    forced,
+                    rescan_name,
+                }) => {
+                    self.busy = self.busy.saturating_sub(1);
+                    for id in &show_ids {
+                        self.media_scan_inflight.remove(id);
+                        if forced {
+                            self.media_scan_forced.remove(id);
+                        }
+                    }
+                    let checked = files.len() + missing.len();
+                    for (show_id, path, info) in files {
+                        if let Some(show) = self.lib.show_mut(show_id) {
+                            if let Some(f) = show.files.iter_mut().find(|f| f.path == path) {
+                                f.size = info.size;
+                                f.media_info = Some(info);
+                            }
+                        }
+                    }
+                    for (show_id, size) in disk_sizes {
+                        if let Some(show) = self.lib.show_mut(show_id) {
+                            show.disk_size = Some(size);
+                        }
+                    }
+                    for (show_id, path) in &missing {
+                        if let Some(show) = self.lib.show_mut(*show_id) {
+                            if let Some(f) = show.files.iter_mut().find(|f| &f.path == path) {
+                                f.media_info = None;
+                            }
+                        }
+                    }
+                    // Persist the inspected info so it is ready on the next launch.
+                    self.dirty = true;
+                    self.plan_dirty = true;
+                    if forced {
+                        let name = rescan_name.unwrap_or_else(|| "Show".into());
+                        let missing_txt = if missing.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; {} file(s) not found on disk", missing.len())
+                        };
+                        self.set_ok(format!(
+                            "Rescanned \"{name}\": checked {checked} file(s), refreshed codec and languages{missing_txt}."
+                        ));
+                    }
+                    // A forced rescan may have been requested while another job was running.
+                    if !self.media_scan_forced.is_empty() {
+                        self.ensure_media_info(ctx, None);
+                    }
+                }
                 Ok(TaskMsg::Scanned { result }) => {
                     self.busy = self.busy.saturating_sub(1);
                     match result {
@@ -547,6 +644,7 @@ impl KuratorApp {
                                 "Scan complete: {} show(s), {} file(s){}.",
                                 stats.shows, stats.files, extra
                             ));
+                            self.ensure_media_info(ctx, None);
                         }
                         Err(e) => self.set_error(format!("Scan failed: {e}")),
                     }
@@ -634,6 +732,159 @@ impl KuratorApp {
         self.plan_scope = PlanScope::Show;
         self.build_preview();
         self.tab = Tab::Rename;
+    }
+
+    /// Jump to the Cleanup tab with a fresh audio-cleanup preview for one show.
+    pub fn preview_show_cleanup(&mut self, show_id: Id) {
+        self.select_show(Some(show_id));
+        self.cleanup_scope = CleanupScope::Show;
+        self.build_cleanup_preview();
+        self.tab = Tab::Cleanup;
+    }
+
+    pub fn is_media_scanning(&self, show_id: Id) -> bool {
+        self.media_scan_inflight.contains(&show_id)
+    }
+
+    /// Inspect video codecs, audio languages and folder sizes in the background for
+    /// files whose cached info is missing or stale, then save it into the library.
+    /// Everything with fresh cached info is skipped, so selecting a show is instant.
+    pub fn ensure_media_info(&mut self, ctx: &egui::Context, only_show: Option<Id>) {
+        let mut work: Vec<MediaScanWork> = Vec::new();
+        for show in &self.lib.shows {
+            if let Some(id) = only_show {
+                if show.id != id {
+                    continue;
+                }
+            } else if show.ignored || show.missing {
+                continue;
+            }
+            if self.media_scan_inflight.contains(&show.id) {
+                continue;
+            }
+            let forced = self.media_scan_forced.contains(&show.id);
+            let need_size = forced
+                || show
+                    .disk_size
+                    .as_ref()
+                    .map_or(!show.missing, |d| !d.is_fresh(show));
+            let mut probe = Vec::new();
+            for f in &show.files {
+                let fresh = !forced
+                    && f.media_info
+                        .as_ref()
+                        .map_or(false, |m| m.is_fresh(&f.path));
+                if !fresh {
+                    if let Some((size, mtime)) = file_stamp(&f.path) {
+                        probe.push((f.path.clone(), size, mtime));
+                    }
+                }
+            }
+            if need_size || !probe.is_empty() {
+                work.push(MediaScanWork {
+                    show_id: show.id,
+                    dir: show.dir.clone(),
+                    files: show.files.len(),
+                    video_bytes: show.total_size(),
+                    forced,
+                    probe,
+                });
+            }
+        }
+        if work.is_empty() {
+            return;
+        }
+        let show_ids: Vec<Id> = work.iter().map(|w| w.show_id).collect();
+        let forced = work.iter().any(|w| w.forced);
+        let rescan_name = if forced && show_ids.len() == 1 {
+            self.lib.show(show_ids[0]).map(|s| s.display_name().to_string())
+        } else {
+            None
+        };
+        for id in &show_ids {
+            self.media_scan_inflight.insert(*id);
+        }
+        self.busy += 1;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut files = Vec::new();
+            let mut disk_sizes = Vec::new();
+            let mut missing = Vec::new();
+            for w in work {
+                for (path, size, mtime) in w.probe {
+                    match audio::probe(&path) {
+                        Ok(media) => files.push((
+                            w.show_id,
+                            path,
+                            CachedMediaInfo {
+                                size,
+                                mtime,
+                                video_codec: media.video_codec,
+                                audio_languages: media.audio_languages,
+                            },
+                        )),
+                        Err(_) => {
+                            if file_stamp(&path).is_none() {
+                                missing.push((w.show_id, path));
+                            } else {
+                                // Cache an empty result for unreadable files so the
+                                // background job does not retry them on every frame.
+                                files.push((
+                                    w.show_id,
+                                    path,
+                                    CachedMediaInfo {
+                                        size,
+                                        mtime,
+                                        video_codec: None,
+                                        audio_languages: Vec::new(),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                disk_sizes.push((
+                    w.show_id,
+                    CachedDiskSize {
+                        dir: w.dir.clone(),
+                        files: w.files,
+                        video_bytes: w.video_bytes,
+                        bytes: directory_size(&w.dir),
+                    },
+                ));
+            }
+            let _ = tx.send(TaskMsg::MediaInfo {
+                show_ids,
+                files,
+                disk_sizes,
+                missing,
+                forced,
+                rescan_name,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Force a fresh background check of one show's files on disk (codec, audio
+    /// languages, size and folder footprint), even when cached info looks valid.
+    /// Useful when files were replaced while keeping the same names.
+    pub fn rescan_show_media(&mut self, ctx: &egui::Context, show_id: Id) {
+        let Some(show) = self.lib.show_mut(show_id) else {
+            return;
+        };
+        if show.missing {
+            self.set_error("This show's folder is offline — reconnect it before rescanning.");
+            return;
+        }
+        show.disk_size = None;
+        for f in &mut show.files {
+            f.media_info = None;
+        }
+        self.media_scan_forced.insert(show_id);
+        self.dirty = true;
+        self.set_info("Rescanning show files in the background…");
+        self.ensure_media_info(ctx, Some(show_id));
     }
 
     pub fn build_preview(&mut self) {

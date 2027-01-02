@@ -292,6 +292,17 @@ pub fn parse_season_dir(name: &str) -> Option<u32> {
         let second = tokens.get(1)?;
         return season_number_token(second).filter(|n| *n <= 200);
     }
+    // Numbered section prefix ahead of a season marker, e.g. "1a. Season 1 (1994-95)",
+    // "1b. Season 2 (1995-96)", "2. Series 2". The prefix is a collection ordering
+    // label; the number after "Season"/"Series" is the season.
+    if tokens.len() >= 3
+        && first.len() <= 3
+        && first.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && first.chars().all(|c| c.is_ascii_alphanumeric())
+        && (tokens[1] == "season" || tokens[1] == "series")
+    {
+        return season_number_token(&tokens[2]).filter(|n| *n <= 200);
+    }
     // "1st Season", "2nd Season", "3rd Season", "4th Season"
     if let Some(ord) = first
         .strip_suffix("st")
@@ -654,6 +665,16 @@ fn parse_s_token(s: &str) -> Option<(usize, u32, Option<u32>, Option<u32>)> {
         return None;
     }
     let season: u32 = chars[season_start..i].iter().collect::<String>().parse().ok()?;
+    // Allow a separator between the season and episode markers: "S01E02",
+    // "S01 E02", "S01-E02", "S01 - E02".
+    let mut sep = 0;
+    while i < chars.len() && (chars[i] == ' ' || chars[i] == '-') {
+        i += 1;
+        sep += 1;
+        if sep > 2 {
+            return None;
+        }
+    }
     if i >= chars.len() || chars[i] != 'e' {
         return None;
     }
@@ -908,6 +929,20 @@ mod tests {
     }
 
     #[test]
+    fn spaced_sxx_exx() {
+        let r = p("HIGHLANDER (T.A.S) - S01 E01 - The Last of the MacLeods (1080p - Web-DL)");
+        assert_eq!(r.title, "HIGHLANDER");
+        assert_eq!(r.season, Some(1));
+        assert_eq!(r.episode, Some(1));
+        assert_eq!(r.episode_title_hint.as_deref(), Some("The Last of the MacLeods"));
+
+        let r = p("Show - S02-E03 - Title");
+        assert_eq!(r.title, "Show");
+        assert_eq!(r.season, Some(2));
+        assert_eq!(r.episode, Some(3));
+    }
+
+    #[test]
     fn nxm_style() {
         let r = p("Stargate.Atlantis.1x02.720p");
         assert_eq!(r.title, "Stargate Atlantis");
@@ -980,6 +1015,8 @@ mod tests {
         assert_eq!(parse_season_dir("01"), Some(1));
         assert_eq!(parse_season_dir("2023"), None);
         assert_eq!(parse_season_dir("Show Season 1"), None);
+        assert_eq!(parse_season_dir("1a. Season 1 (1994-95)"), Some(1));
+        assert_eq!(parse_season_dir("1b. Season 2 (1995-96)"), Some(2));
         assert_eq!(parse_season_dir("Spirited Away (2001)"), None);
         assert_eq!(parse_loose_season("Show Arc 2"), Some(2));
         assert_eq!(parse_loose_season("Random Folder"), None);
